@@ -9,35 +9,47 @@ const PORT = 3000;
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const OVERRIDES_FILE = path.join(DATA_DIR, 'portfolio-overrides.json');
 
-function createGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
+let cachedApiKey = '';
+let sharedAiClient: GoogleGenAI | null = null;
+let sharedTtsClient: GoogleGenAI | null = null;
+
+function getValidGeminiApiKey(): string | null {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     return null;
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
+  return apiKey;
+}
+
+function createGeminiClient(): GoogleGenAI | null {
+  const apiKey = getValidGeminiApiKey();
+  if (!apiKey) return null;
+  if (!sharedAiClient || cachedApiKey !== apiKey) {
+    cachedApiKey = apiKey;
+    sharedAiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
       },
-    },
-  });
+    });
+    sharedTtsClient = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return sharedAiClient;
 }
 
 function createTtsClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    return null;
-  }
-  return new GoogleGenAI({
-    apiKey,
-    apiVersion: 'v1beta',
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+  if (!createGeminiClient()) return null;
+  return sharedTtsClient;
 }
 
 const SYSTEM_INSTRUCTION = `You are Mohammad Ibrahim's dedicated personal assistant representing him on his 24/7 Live Chat portfolio desk.
@@ -405,7 +417,7 @@ async function synthesizeGeminiLiveHumanWav(
         clearTimeout(timer);
         resolve();
       };
-      const timer = setTimeout(finish, 12000);
+      const timer = setTimeout(finish, 4500);
 
       try {
         const connected = await ttsClient.live.connect({
@@ -501,71 +513,44 @@ async function synthesizeSpeechAudio(
   const ttsClient = createTtsClient();
 
   const isMalePersona = assistantId === 'ibrat';
-  const liveVoiceName =
-    lang === 'bn'
-      ? isMalePersona
-        ? 'bn-in-podcaster-1'
-        : 'bn-in-assistant-1'
-      : isMalePersona
-        ? 'Achird'
-        : 'Aoede';
+  const ttsVoiceName = isMalePersona ? 'Fenrir' : 'Kore';
+  const liveVoiceName = isMalePersona ? 'Achird' : 'Aoede';
 
   if (ttsClient) {
-    // Tier 1: Gemini 4 Live Native Human Audio (conversational real human breathing & phone cadence, no 10/day cap)
-    const liveCooldown = ttsModelCooldownUntil.get('gemini-4-live') || 0;
-    if (liveCooldown <= Date.now()) {
-      const liveWav = await synthesizeGeminiLiveHumanWav(
-        ttsClient,
-        normalizedText,
-        lang,
-        liveVoiceName,
-        callStyle
-      );
-      if (liveWav) {
-        generated = { ...liveWav, engine: 'gemini-4-live' };
-      }
-    }
+    const speechStyle =
+      callStyle === 'phone'
+        ? lang === 'bn'
+          ? 'Speaking live on a mobile phone call in warm, natural, conversational Bangladeshi Bengali — relaxed phone-call cadence, clear pronunciation, friendly human customer care executive'
+          : 'Speaking live on a mobile phone call in warm, natural, conversational English — friendly customer care executive cadence'
+        : lang === 'bn'
+          ? 'Warm, polite, natural Bangladeshi executive assistant speaking fluent Bengali clearly'
+          : 'Warm, polite, articulate executive assistant speaking clear English';
 
-    // Tier 2-4: Fallback Gemini TTS models
-    if (!generated) {
-      const candidates: Array<{ model: string; voiceName: string; supportsMetadata: boolean }> =
-        [
-          {
-            model: 'gemini-3.8-flash-tts',
-            voiceName: liveVoiceName,
-            supportsMetadata: true,
-          },
-          {
-            model: 'gemini-3.1-flash-tts-preview',
-            voiceName: lang === 'en' && !isMalePersona ? 'Aoede' : 'Kore',
-            supportsMetadata: false,
-          },
-          {
-            model: 'gemini-3.8-flash-lite-tts',
-            voiceName: lang === 'bn' ? 'Kore' : 'Zephyr',
-            supportsMetadata: true,
-          },
-        ];
+    // Tier 1 & 2: Low-latency Gemini 3.8 TTS models (fast unary WAV with v1beta speechMetadata)
+    const fastTtsCandidates: Array<{ model: string; voiceName: string; supportsMetadata: boolean }> = [
+      {
+        model: 'gemini-3.8-flash-lite-tts',
+        voiceName: ttsVoiceName,
+        supportsMetadata: true,
+      },
+      {
+        model: 'gemini-3.8-flash-tts',
+        voiceName: ttsVoiceName,
+        supportsMetadata: true,
+      },
+    ];
 
-      const speechStyle =
-        callStyle === 'phone'
-          ? lang === 'bn'
-            ? 'Speaking live on a mobile phone call in warm, natural, conversational Bangladeshi Bengali — relaxed phone-call cadence, natural pauses, friendly human customer care executive answering a call'
-            : 'Speaking live on a mobile phone call in warm, natural, conversational English — friendly customer care executive cadence'
-          : lang === 'bn'
-            ? 'Warm, polite, natural Bangladeshi executive assistant speaking fluent Bengali clearly'
-            : 'Warm, polite, articulate executive assistant speaking clear English';
+    for (const candidate of fastTtsCandidates) {
+      const blockedUntil = ttsModelCooldownUntil.get(candidate.model) || 0;
+      if (blockedUntil > Date.now()) continue;
 
-      for (const candidate of candidates) {
-        const blockedUntil = ttsModelCooldownUntil.get(candidate.model) || 0;
-        if (blockedUntil > Date.now()) continue;
+      try {
+        const part: Record<string, unknown> = candidate.supportsMetadata
+          ? { text: normalizedText, speechMetadata: { style: speechStyle } }
+          : { text: normalizedText };
 
-        try {
-          const part: Record<string, unknown> = candidate.supportsMetadata
-            ? { text: normalizedText, speechMetadata: { style: speechStyle } }
-            : { text: normalizedText };
-
-          const ttsResponse = await ttsClient.models.generateContent({
+        const ttsResponse = await Promise.race([
+          ttsClient.models.generateContent({
             model: candidate.model,
             contents: [{ role: 'user', parts: [part] }],
             config: {
@@ -576,27 +561,47 @@ async function synthesizeSpeechAudio(
                 },
               },
             },
-          });
+          }),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 4200)),
+        ]);
 
-          const base64Audio =
-            ttsResponse.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-          if (base64Audio) {
-            generated = {
-              base64: base64Audio,
-              buffer: Buffer.from(base64Audio, 'base64'),
-              mimeType: 'audio/wav',
-              engine: candidate.model,
-            };
-            break;
-          }
-        } catch (err) {
-          const formatted = formatGeminiError(err);
-          if (formatted.status === 429) {
-            ttsModelCooldownUntil.set(
-              candidate.model,
-              Date.now() + TTS_QUOTA_COOLDOWN_MS
-            );
-          }
+        if (!ttsResponse) continue;
+
+        const base64Audio =
+          ttsResponse.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+        if (base64Audio) {
+          generated = {
+            base64: base64Audio,
+            buffer: Buffer.from(base64Audio, 'base64'),
+            mimeType: 'audio/wav',
+            engine: candidate.model,
+          };
+          break;
+        }
+      } catch (err) {
+        const formatted = formatGeminiError(err);
+        if (formatted.status === 429) {
+          ttsModelCooldownUntil.set(
+            candidate.model,
+            Date.now() + TTS_QUOTA_COOLDOWN_MS
+          );
+        }
+      }
+    }
+
+    // Tier 3: Gemini 4 Live Audio fallback (4.5s budget)
+    if (!generated) {
+      const liveCooldown = ttsModelCooldownUntil.get('gemini-4-live') || 0;
+      if (liveCooldown <= Date.now()) {
+        const liveWav = await synthesizeGeminiLiveHumanWav(
+          ttsClient,
+          normalizedText,
+          lang,
+          liveVoiceName,
+          callStyle
+        );
+        if (liveWav) {
+          generated = { ...liveWav, engine: 'gemini-4-live' };
         }
       }
     }
@@ -810,7 +815,6 @@ async function startServer() {
             config: {
               systemInstruction: SYSTEM_INSTRUCTION,
               thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-              maxOutputTokens: 380,
             },
           })
         );
@@ -864,16 +868,23 @@ async function startServer() {
     }
 
     try {
-      const response = await withRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents,
-          config: {
-            systemInstruction: SYSTEM_INSTRUCTION,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            maxOutputTokens: 380,
-          },
-        })
+      const chatModel = voiceMode ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
+      const chatThinking = voiceMode ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW;
+      const voiceSystemInstruction = `You are Mohammad Ibrahim's human assistant (${assistantName}) talking live on a 24/7 phone call.
+Speak warmly and naturally like a Bangladeshi colleague on the phone—concise, polite, 1-2 short spoken sentences (under 35 words). Never use markdown, URLs, bullets, or phrases like "click the button below".
+Language rule: If user speaks Bengali or Banglish, reply in natural everyday Bengali Unicode. If English, reply in warm concise English.
+Facts about Md. Ibrahim (মোঃ ইব্রাহিম): Born 24 Apr 2007; CST Diploma student at National Polytechnic College, Chattogram (Halishahar B-Block); IT/ICT & online specialist since 2016; Founder of RNI Graphics (since 2020) & ex-Techjafra Agency; Services: E-Commerce Page Admin/Orders (24/7), Graphic Design (24h), Video Editing/Reels (24-48h), AI Websites (2-4 days), Office Accounts; Official CV can be viewed or downloaded on this page; 24/7 Hotlines: 09611 525 249, 09697 136 311; WhatsApp: 01752 736 311.`;
+      const response = await withRetry(
+        () =>
+          ai.models.generateContent({
+            model: chatModel,
+            contents,
+            config: {
+              systemInstruction: voiceMode ? voiceSystemInstruction : SYSTEM_INSTRUCTION,
+              thinkingConfig: { thinkingLevel: chatThinking },
+            },
+          }),
+        voiceMode ? 0 : 2
       );
 
       const reply = response.text?.trim();

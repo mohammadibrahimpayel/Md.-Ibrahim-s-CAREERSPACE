@@ -173,6 +173,7 @@ export function LiveChatWidget({
   const [isTranscribingVoice, setIsTranscribingVoice] = useState(false);
   const [needsAudioUnlock, setNeedsAudioUnlock] = useState(false);
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
+  const [interimTranscript, setInterimTranscript] = useState('');
   const [callTurns, setCallTurns] = useState<CallTurn[]>([]);
 
   const [messages, setMessages] = useState<ChatMessage[]>(() => {
@@ -203,18 +204,20 @@ export function LiveChatWidget({
   const connectTimerRef = useRef<number | null>(null);
   const speechTimeoutRef = useRef<number | null>(null);
   const recognitionRestartTimerRef = useRef<number | null>(null);
+  const speechSessionIdRef = useRef(0);
   const speechErrorCountRef = useRef(0);
   const triedAltBnLocaleRef = useRef(false);
+  const interimTextRef = useRef('');
+  const submittedInterimRef = useRef(false);
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
   const unlockedAudioRef = useRef<HTMLAudioElement | null>(null);
-  const audioUnlockedRef = useRef(false);
-  const telephonyCtxRef = useRef<AudioContext | null>(null);
-  const telephonySourceBoundRef = useRef(false);
-  const telephonyHighpassRef = useRef<BiquadFilterNode | null>(null);
-  const telephonyPeakingRef = useRef<BiquadFilterNode | null>(null);
-  const telephonyLowpassRef = useRef<BiquadFilterNode | null>(null);
+  const sfxAudioCtxRef = useRef<AudioContext | null>(null);
   const pendingAudioRef = useRef<{ text: string; lang: Language } | null>(null);
   const ttsClientCacheRef = useRef<Map<string, string>>(new Map());
+  const inFlightTtsRef = useRef<Map<string, Promise<string | null>>>(new Map());
+  const ttsSeqRef = useRef(0);
+  const callTurnSeqRef = useRef(0);
+  const callAbortRef = useRef<AbortController | null>(null);
   const recognitionRef = useRef<{ stop: () => void; abort: () => void } | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
@@ -333,76 +336,22 @@ export function LiveChatWidget({
     }
   }, [callTurns, callPhase, callActive]);
 
-  const setTelephonyFilterMode = (mode: 'phone' | 'clean') => {
-    const ctx = telephonyCtxRef.current;
-    const hp = telephonyHighpassRef.current;
-    const pk = telephonyPeakingRef.current;
-    const lp = telephonyLowpassRef.current;
-    if (!ctx || !hp || !pk || !lp) return;
-    const now = ctx.currentTime;
-    if (mode === 'phone') {
-      // Warm VoLTE HD mobile voice curve: keeps natural chest warmth & human breathing
-      hp.frequency.setValueAtTime(120, now);
-      pk.gain.setValueAtTime(1.4, now);
-      lp.frequency.setValueAtTime(7200, now);
-    } else {
-      hp.frequency.setValueAtTime(40, now);
-      pk.gain.setValueAtTime(0, now);
-      lp.frequency.setValueAtTime(18000, now);
-    }
-  };
-
-  const ensureTelephonyGraph = (el: HTMLAudioElement) => {
-    if (typeof window === 'undefined' || telephonySourceBoundRef.current) {
-      if (telephonyCtxRef.current?.state === 'suspended') {
-        void telephonyCtxRef.current.resume().catch(() => {});
-      }
-      return;
-    }
+  const getSharedSfxContext = (): AudioContext | null => {
+    if (typeof window === 'undefined') return null;
     try {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      const source = ctx.createMediaElementSource(el);
-      const hp = ctx.createBiquadFilter();
-      hp.type = 'highpass';
-      hp.frequency.value = 120;
-
-      const pk = ctx.createBiquadFilter();
-      pk.type = 'peaking';
-      pk.frequency.value = 2100;
-      pk.Q.value = 0.85;
-      pk.gain.value = 1.4;
-
-      const lp = ctx.createBiquadFilter();
-      lp.type = 'lowpass';
-      lp.frequency.value = 7200;
-
-      const comp = ctx.createDynamicsCompressor();
-      comp.threshold.value = -20;
-      comp.knee.value = 14;
-      comp.ratio.value = 2.4;
-      comp.attack.value = 0.008;
-      comp.release.value = 0.18;
-
-      source.connect(hp);
-      hp.connect(pk);
-      pk.connect(lp);
-      lp.connect(comp);
-      comp.connect(ctx.destination);
-
-      telephonyCtxRef.current = ctx;
-      telephonyHighpassRef.current = hp;
-      telephonyPeakingRef.current = pk;
-      telephonyLowpassRef.current = lp;
-      telephonySourceBoundRef.current = true;
-      if (ctx.state === 'suspended') {
-        void ctx.resume().catch(() => {});
+      if (!sfxAudioCtxRef.current || sfxAudioCtxRef.current.state === 'closed') {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (!AudioCtx) return null;
+        sfxAudioCtxRef.current = new AudioCtx();
       }
+      if (sfxAudioCtxRef.current.state === 'suspended') {
+        void sfxAudioCtxRef.current.resume().catch(() => {});
+      }
+      return sfxAudioCtxRef.current;
     } catch {
-      // Fall back transparently to direct HTMLAudioElement output
+      return null;
     }
   };
 
@@ -412,34 +361,11 @@ export function LiveChatWidget({
       unlockedAudioRef.current = new Audio();
       unlockedAudioRef.current.preload = 'auto';
     }
-    ensureTelephonyGraph(unlockedAudioRef.current);
-    if (!audioUnlockedRef.current && unlockedAudioRef.current) {
-      try {
-        const el = unlockedAudioRef.current;
-        el.src =
-          'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
-        el.muted = true;
-        const p = el.play();
-        if (p && typeof p.then === 'function') {
-          void p
-            .then(() => {
-              el.pause();
-              el.muted = false;
-              audioUnlockedRef.current = true;
-              setNeedsAudioUnlock(false);
-            })
-            .catch(() => {
-              el.muted = false;
-            });
-        }
-      } catch {
-        // Ignore browser audio priming errors
-      }
-    }
     return unlockedAudioRef.current;
   };
 
   const stopActiveSpeech = () => {
+    ttsSeqRef.current += 1;
     if (speechTimeoutRef.current) {
       window.clearTimeout(speechTimeoutRef.current);
       speechTimeoutRef.current = null;
@@ -464,6 +390,9 @@ export function LiveChatWidget({
   };
 
   const stopVoiceRecognition = () => {
+    speechSessionIdRef.current += 1;
+    interimTextRef.current = '';
+    setInterimTranscript('');
     if (recognitionRestartTimerRef.current) {
       window.clearTimeout(recognitionRestartTimerRef.current);
       recognitionRestartTimerRef.current = null;
@@ -497,6 +426,9 @@ export function LiveChatWidget({
 
   const cleanupCallResources = () => {
     callActiveRef.current = false;
+    callTurnSeqRef.current += 1;
+    callAbortRef.current?.abort();
+    callAbortRef.current = null;
     if (callTimerRef.current) {
       window.clearInterval(callTimerRef.current);
       callTimerRef.current = null;
@@ -565,6 +497,7 @@ export function LiveChatWidget({
   const startVoiceRecognition = (localeOverride?: string) => {
     if (!callActiveRef.current || micMutedRef.current) return;
     stopVoiceRecognition();
+    const mySessionId = speechSessionIdRef.current;
 
     const win = window as unknown as {
       SpeechRecognition?: new () => {
@@ -572,7 +505,13 @@ export function LiveChatWidget({
         interimResults: boolean;
         continuous: boolean;
         maxAlternatives: number;
-        onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onresult:
+          | ((e: {
+              results: ArrayLike<
+                ArrayLike<{ transcript: string }> & { isFinal?: boolean }
+              >;
+            }) => void)
+          | null;
         onerror: ((e: { error?: string }) => void) | null;
         onend: (() => void) | null;
         start: () => void;
@@ -584,7 +523,13 @@ export function LiveChatWidget({
         interimResults: boolean;
         continuous: boolean;
         maxAlternatives: number;
-        onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onresult:
+          | ((e: {
+              results: ArrayLike<
+                ArrayLike<{ transcript: string }> & { isFinal?: boolean }
+              >;
+            }) => void)
+          | null;
         onerror: ((e: { error?: string }) => void) | null;
         onend: (() => void) | null;
         start: () => void;
@@ -599,8 +544,8 @@ export function LiveChatWidget({
       callPhaseRef.current = 'listening';
       setCallMicHint(
         callLangRef.current === 'bn'
-          ? 'লাইভ ভয়েস রেকর্ড করতে মাইক/রেকর্ড বাটন ব্যবহার করুন অথবা নিচে লিখে পাঠান।'
-          : 'Use the Record button below or type to talk live.'
+          ? 'লাইভ ভয়েস রেকর্ড করতে মাইক বাটনে ট্যাপ করুন অথবা নিচে লিখে পাঠান।'
+          : 'Tap the Mic Record button below or type to talk live.'
       );
       return;
     }
@@ -610,21 +555,47 @@ export function LiveChatWidget({
       const targetLocale =
         localeOverride || (callLangRef.current === 'bn' ? 'bn-BD' : 'en-US');
       recognition.lang = targetLocale;
-      recognition.interimResults = false;
+      recognition.interimResults = true;
       recognition.continuous = false;
       recognition.maxAlternatives = 1;
+      interimTextRef.current = '';
+      submittedInterimRef.current = false;
 
       recognition.onresult = (event) => {
-        const spoken = event.results?.[0]?.[0]?.transcript?.trim();
-        if (spoken && callActiveRef.current) {
+        if (mySessionId !== speechSessionIdRef.current || !callActiveRef.current) return;
+        let finalText = '';
+        let interimText = '';
+        for (let i = 0; i < event.results.length; i += 1) {
+          const res = event.results[i];
+          const text = res?.[0]?.transcript?.trim() || '';
+          if (!text) continue;
+          if (res.isFinal) {
+            finalText += `${finalText ? ' ' : ''}${text}`;
+          } else {
+            interimText += `${interimText ? ' ' : ''}${text}`;
+          }
+        }
+
+        if (interimText) {
+          interimTextRef.current = interimText;
+          setInterimTranscript(interimText);
+        }
+
+        if (finalText) {
+          submittedInterimRef.current = true;
+          interimTextRef.current = '';
+          setInterimTranscript('');
           speechErrorCountRef.current = 0;
           setCallMicHint(null);
-          void submitVoiceCallQuery(spoken);
+          void submitVoiceCallQuery(finalText);
         }
       };
 
       recognition.onerror = (event) => {
+        if (mySessionId !== speechSessionIdRef.current) return;
         const code = event?.error || '';
+        if (code === 'aborted') return;
+
         if (
           code === 'language-not-supported' &&
           targetLocale === 'bn-BD' &&
@@ -632,7 +603,11 @@ export function LiveChatWidget({
         ) {
           triedAltBnLocaleRef.current = true;
           recognitionRestartTimerRef.current = window.setTimeout(() => {
-            if (callActiveRef.current && !micMutedRef.current) {
+            if (
+              mySessionId === speechSessionIdRef.current &&
+              callActiveRef.current &&
+              !micMutedRef.current
+            ) {
               startVoiceRecognition('bn-IN');
             }
           }, 150);
@@ -643,24 +618,32 @@ export function LiveChatWidget({
           speechErrorCountRef.current = 99;
           setCallMicHint(
             callLangRef.current === 'bn'
-              ? 'মাইক অনুমতি না থাকায় নিচের বাটনে ট্যাপ করুন বা লিখে পাঠান—উত্তর মুখে বলে শোনানো হবে।'
-              : 'Mic access unavailable—tap a quick prompt or type below for instant spoken replies.'
+              ? 'মাইক অনুমতি না থাকায় নিচের টপিকে ট্যাপ করুন বা লিখে পাঠান—উত্তর মুখে বলে শোনানো হবে।'
+              : 'Mic access unavailable—tap a quick topic or type below for instant voice replies.'
           );
           return;
         }
 
-        if (code === 'language-not-supported' || code === 'network' || code === 'audio-capture') {
+        if (code === 'network' || code === 'audio-capture') {
+          speechErrorCountRef.current += 1;
+          if (speechErrorCountRef.current >= 3) {
+            setCallMicHint(
+              callLangRef.current === 'bn'
+                ? 'মাইক সিগন্যাল দুর্বল—নিচের রেকর্ড বাটনে ট্যাপ করে কথা বলুন বা লিখে পাঠান।'
+                : 'Mic connection unstable—use the Record button or type below.'
+            );
+          }
+          return;
+        }
+
+        if (code === 'language-not-supported') {
           speechErrorCountRef.current = 99;
           setCallMicHint(
             callLangRef.current === 'bn'
-              ? 'ব্রাউজারের সরাসরি স্পিচ সেবা ব্যস্ত থাকলে পাশের রেকর্ড বাটনে চেপে বাংলায় কথা বলুন বা লিখে পাঠান।'
-              : 'Live browser speech unavailable—tap the Record button next to Send or type below.'
+              ? 'পাশের রেকর্ড বাটনে ট্যাপ করে বাংলায় কথা বলুন বা লিখে পাঠান।'
+              : 'Tap the Record button next to Send or type below.'
           );
           return;
-        }
-
-        if (code === 'no-speech') {
-          speechErrorCountRef.current += 1;
         }
       };
 
@@ -668,22 +651,42 @@ export function LiveChatWidget({
         if (recognitionRef.current === recognition) {
           recognitionRef.current = null;
         }
-        // Automatically keep listening for Bangla/English voice turns unless muted or speaking/thinking
+        if (mySessionId !== speechSessionIdRef.current) return;
+
+        // If mobile Chrome ended before marking isFinal, submit the captured spoken phrase
+        const leftover = interimTextRef.current.trim();
+        interimTextRef.current = '';
+        setInterimTranscript('');
+        if (
+          !submittedInterimRef.current &&
+          leftover.length >= 2 &&
+          callActiveRef.current &&
+          callPhaseRef.current === 'listening'
+        ) {
+          submittedInterimRef.current = true;
+          speechErrorCountRef.current = 0;
+          setCallMicHint(null);
+          void submitVoiceCallQuery(leftover);
+          return;
+        }
+
+        // Keep listening continuously on pauses/silences unless muted or mic denied
         if (
           callActiveRef.current &&
           !micMutedRef.current &&
           callPhaseRef.current === 'listening' &&
-          speechErrorCountRef.current < 4
+          speechErrorCountRef.current < 3
         ) {
           recognitionRestartTimerRef.current = window.setTimeout(() => {
             if (
+              mySessionId === speechSessionIdRef.current &&
               callActiveRef.current &&
               !micMutedRef.current &&
               callPhaseRef.current === 'listening'
             ) {
               startVoiceRecognition(targetLocale);
             }
-          }, 420);
+          }, 260);
         }
       };
 
@@ -704,7 +707,21 @@ export function LiveChatWidget({
       callPhaseRef.current = 'listening';
     } else {
       speechErrorCountRef.current = 0;
-      startVoiceRecognition();
+      setCallPhase('listening');
+      callPhaseRef.current = 'listening';
+      // 280ms echo-guard window so speaker tail never feeds back into the microphone
+      if (recognitionRestartTimerRef.current) {
+        window.clearTimeout(recognitionRestartTimerRef.current);
+      }
+      recognitionRestartTimerRef.current = window.setTimeout(() => {
+        if (
+          callActiveRef.current &&
+          !micMutedRef.current &&
+          callPhaseRef.current === 'listening'
+        ) {
+          startVoiceRecognition();
+        }
+      }, 280);
     }
   };
 
@@ -820,39 +837,51 @@ export function LiveChatWidget({
     const cached = ttsClientCacheRef.current.get(cacheKey);
     if (cached) return cached;
 
-    const controller = new AbortController();
-    const ttsTimer = window.setTimeout(() => controller.abort(), 18000);
-    try {
-      const res = await fetch('/api/tts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          text: clean,
-          lang: targetLang,
-          callStyle,
-          assistantId: activePersona.id,
-        }),
-      });
-      window.clearTimeout(ttsTimer);
-      if (!res.ok) return null;
-      const json = await parseJsonResponseSafe<{
-        audioBase64?: string;
-        mimeType?: string;
-      }>(res);
-      if (json?.audioBase64) {
-        const dataUrl = `data:${json.mimeType || 'audio/wav'};base64,${json.audioBase64}`;
-        if (ttsClientCacheRef.current.size >= 40) {
-          const oldest = ttsClientCacheRef.current.keys().next().value;
-          if (oldest) ttsClientCacheRef.current.delete(oldest);
+    const existing = inFlightTtsRef.current.get(cacheKey);
+    if (existing) return existing;
+
+    const pendingPromise = (async (): Promise<string | null> => {
+      const controller = new AbortController();
+      const ttsTimer = window.setTimeout(() => controller.abort(), 6000);
+      try {
+        const res = await fetch('/api/tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            text: clean,
+            lang: targetLang,
+            callStyle,
+            assistantId: activePersona.id,
+          }),
+        });
+        window.clearTimeout(ttsTimer);
+        if (!res.ok) return null;
+        const json = await parseJsonResponseSafe<{
+          audioBase64?: string;
+          mimeType?: string;
+        }>(res);
+        if (json?.audioBase64) {
+          const dataUrl = `data:${json.mimeType || 'audio/wav'};base64,${json.audioBase64}`;
+          if (ttsClientCacheRef.current.size >= 40) {
+            const oldest = ttsClientCacheRef.current.keys().next().value;
+            if (oldest) ttsClientCacheRef.current.delete(oldest);
+          }
+          ttsClientCacheRef.current.set(cacheKey, dataUrl);
+          return dataUrl;
         }
-        ttsClientCacheRef.current.set(cacheKey, dataUrl);
-        return dataUrl;
+      } catch {
+        window.clearTimeout(ttsTimer);
       }
-    } catch {
-      window.clearTimeout(ttsTimer);
+      return null;
+    })();
+
+    inFlightTtsRef.current.set(cacheKey, pendingPromise);
+    try {
+      return await pendingPromise;
+    } finally {
+      inFlightTtsRef.current.delete(cacheKey);
     }
-    return null;
   };
 
   const speakAssistantReply = async (rawText: string, targetLang: Language) => {
@@ -870,12 +899,14 @@ export function LiveChatWidget({
 
     stopVoiceRecognition();
     stopActiveSpeech();
+    const mySpeechSeq = ttsSeqRef.current;
     setCallPhase('speaking');
+    callPhaseRef.current = 'speaking';
     pendingAudioRef.current = null;
     setNeedsAudioUnlock(false);
 
     const dataUrl = await fetchTtsAudioDataUrl(spoken, targetLang, 'phone');
-    if (!callActiveRef.current) return;
+    if (!callActiveRef.current || mySpeechSeq !== ttsSeqRef.current) return;
     if (speakerMutedRef.current) {
       finishSpeakingTurn();
       return;
@@ -883,8 +914,6 @@ export function LiveChatWidget({
 
     if (dataUrl) {
       const audio = unlockedAudioRef.current || new Audio();
-      ensureTelephonyGraph(audio);
-      setTelephonyFilterMode('phone');
       audio.muted = false;
       audio.volume = 1;
       audio.src = dataUrl;
@@ -893,13 +922,17 @@ export function LiveChatWidget({
         if (activeAudioRef.current === audio) {
           activeAudioRef.current = null;
         }
-        finishSpeakingTurn();
+        if (mySpeechSeq === ttsSeqRef.current) {
+          finishSpeakingTurn();
+        }
       };
       audio.onerror = () => {
         if (activeAudioRef.current === audio) {
           activeAudioRef.current = null;
         }
-        speakViaBrowserSpeech(spoken, targetLang);
+        if (mySpeechSeq === ttsSeqRef.current) {
+          speakViaBrowserSpeech(spoken, targetLang);
+        }
       };
       try {
         await audio.play();
@@ -925,6 +958,7 @@ export function LiveChatWidget({
     }
     primeAudioElement();
     stopActiveSpeech();
+    const mySpeechSeq = ttsSeqRef.current;
 
     const targetLang = detectConversationLanguage(rawText, lang);
     const spoken = preparePhoneSpeechText(rawText, targetLang);
@@ -932,10 +966,10 @@ export function LiveChatWidget({
 
     setSpeakingMsgId(msgId);
     const dataUrl = await fetchTtsAudioDataUrl(spoken, targetLang, 'clean');
+    if (mySpeechSeq !== ttsSeqRef.current) return;
+
     if (dataUrl) {
       const audio = unlockedAudioRef.current || new Audio();
-      ensureTelephonyGraph(audio);
-      setTelephonyFilterMode('clean');
       audio.muted = false;
       audio.volume = 1;
       audio.src = dataUrl;
@@ -963,6 +997,9 @@ export function LiveChatWidget({
     const trimmed = rawQuery.trim();
     if (!trimmed || !callActiveRef.current) return;
 
+    callAbortRef.current?.abort();
+    const turnSeq = ++callTurnSeqRef.current;
+
     primeAudioElement();
     stopActiveSpeech();
     stopVoiceRecognition();
@@ -971,6 +1008,7 @@ export function LiveChatWidget({
     setCallLang(replyLang);
     callLangRef.current = replyLang;
     setCallPhase('thinking');
+    callPhaseRef.current = 'thinking';
 
     const assistantName = activePersona.name[replyLang];
     setCallTurns((prev) => [
@@ -1004,7 +1042,8 @@ export function LiveChatWidget({
 
     if (geminiConfigured) {
       const controller = new AbortController();
-      const timeoutId = window.setTimeout(() => controller.abort(), 4500);
+      callAbortRef.current = controller;
+      const timeoutId = window.setTimeout(() => controller.abort(), 3500);
       try {
         const res = await fetch('/api/chat', {
           method: 'POST',
@@ -1032,10 +1071,14 @@ export function LiveChatWidget({
         }
       } catch {
         window.clearTimeout(timeoutId);
+      } finally {
+        if (callAbortRef.current === controller) {
+          callAbortRef.current = null;
+        }
       }
     }
 
-    if (!callActiveRef.current) return;
+    if (!callActiveRef.current || turnSeq !== callTurnSeqRef.current) return;
 
     const cleanDisplayText = stripMarkdownForSpeech(finalReplyText);
     setCallTurns((prev) => [
@@ -1063,53 +1106,15 @@ export function LiveChatWidget({
     await speakAssistantReply(finalReplyText, replyLang);
   };
 
-  const playRingbackTone = () => {
-    if (speakerMutedRef.current || typeof window === 'undefined') return;
-    try {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      const now = ctx.currentTime;
-      const gain = ctx.createGain();
-      gain.gain.setValueAtTime(0.0008, now);
-      // Realistic Bangladeshi 425Hz telephone ringback burst
-      gain.gain.exponentialRampToValueAtTime(0.055, now + 0.03);
-      gain.gain.exponentialRampToValueAtTime(0.05, now + 0.34);
-      gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.38);
-      gain.connect(ctx.destination);
-
-      const osc1 = ctx.createOscillator();
-      const osc2 = ctx.createOscillator();
-      osc1.frequency.value = 425;
-      osc2.frequency.value = 450;
-      osc1.connect(gain);
-      osc2.connect(gain);
-      osc1.start(now);
-      osc2.start(now);
-      osc1.stop(now + 0.42);
-      osc2.stop(now + 0.42);
-      window.setTimeout(() => {
-        ctx.close().catch(() => {});
-      }, 1100);
-    } catch {
-      // Ignore Web Audio autoplay blocks
-    }
-  };
-
   const playCallPickupSound = () => {
-    if (speakerMutedRef.current || typeof window === 'undefined') return;
+    if (speakerMutedRef.current) return;
+    const ctx = getSharedSfxContext();
+    if (!ctx) return;
     try {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
       const now = ctx.currentTime;
       const gain = ctx.createGain();
       gain.gain.setValueAtTime(0.001, now);
-      gain.gain.exponentialRampToValueAtTime(0.05, now + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.04, now + 0.01);
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
       gain.connect(ctx.destination);
 
@@ -1120,40 +1125,28 @@ export function LiveChatWidget({
       osc.connect(gain);
       osc.start(now);
       osc.stop(now + 0.07);
-      window.setTimeout(() => {
-        ctx.close().catch(() => {});
-      }, 200);
     } catch {
       // Ignore Web Audio errors
     }
   };
 
   const playCallHangupSound = () => {
-    if (speakerMutedRef.current || typeof window === 'undefined') return;
+    if (speakerMutedRef.current) return;
+    const ctx = getSharedSfxContext();
+    if (!ctx) return;
     try {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
       const now = ctx.currentTime;
       const gain = ctx.createGain();
       gain.gain.setValueAtTime(0.001, now);
-      gain.gain.exponentialRampToValueAtTime(0.04, now + 0.015);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
-      gain.gain.setValueAtTime(0.001, now + 0.15);
-      gain.gain.exponentialRampToValueAtTime(0.04, now + 0.165);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
+      gain.gain.exponentialRampToValueAtTime(0.035, now + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
       gain.connect(ctx.destination);
 
       const osc = ctx.createOscillator();
       osc.frequency.value = 425;
       osc.connect(gain);
       osc.start(now);
-      osc.stop(now + 0.26);
-      window.setTimeout(() => {
-        ctx.close().catch(() => {});
-      }, 400);
+      osc.stop(now + 0.1);
     } catch {
       // Ignore Web Audio errors
     }
@@ -1168,6 +1161,7 @@ export function LiveChatWidget({
     const assistantName = activePersona.name[initialCallLang];
     const greeting = buildVoiceCallGreeting(initialCallLang, assistantName);
 
+    // Pre-fetch greeting TTS immediately (deduplicated via inFlightTtsRef)
     void fetchTtsAudioDataUrl(greeting, initialCallLang, 'phone');
 
     setCallLang(initialCallLang);
@@ -1179,18 +1173,18 @@ export function LiveChatWidget({
     setNeedsAudioUnlock(false);
     pendingAudioRef.current = null;
     setCallMicHint(null);
+    setInterimTranscript('');
     setCallSeconds(0);
     setCallPhase('connecting');
+    callPhaseRef.current = 'connecting';
     setCallTurns([]);
     setCallActive(true);
     callActiveRef.current = true;
 
-    playRingbackTone();
+    playCallPickupSound();
 
     connectTimerRef.current = window.setTimeout(() => {
       if (!callActiveRef.current) return;
-
-      playCallPickupSound();
 
       callTimerRef.current = window.setInterval(() => {
         setCallSeconds((s) => s + 1);
@@ -1218,7 +1212,7 @@ export function LiveChatWidget({
       ]);
 
       void speakAssistantReply(greeting, initialCallLang);
-    }, 520);
+    }, 240);
   };
 
   const endLiveCall = () => {
@@ -1227,6 +1221,7 @@ export function LiveChatWidget({
     setCallActive(false);
     setCallPhase('listening');
     callPhaseRef.current = 'listening';
+    setInterimTranscript('');
     setCallMicHint(null);
     triedAltBnLocaleRef.current = false;
     speechErrorCountRef.current = 0;
@@ -1959,6 +1954,14 @@ export function LiveChatWidget({
                       <p className="mt-0.5 leading-relaxed">{turn.text}</p>
                     </div>
                   ))}
+                  {interimTranscript && (
+                    <div className="ml-6 rounded-lg border border-blue-500/40 bg-blue-600/20 px-3 py-2 text-blue-100">
+                      <span className="block text-[10px] font-semibold opacity-75">
+                        {callLang === 'bn' ? 'শুনছি...' : 'Listening...'}
+                      </span>
+                      <p className="mt-0.5 leading-relaxed">{interimTranscript}</p>
+                    </div>
+                  )}
                   {callMicHint && (
                     <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
                       {callMicHint}
